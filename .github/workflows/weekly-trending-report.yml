@@ -1,8 +1,8 @@
-name: 开源周报推送（每周五 18:00）
+name: 开源周报推送（每周五 12:00）
 on:
   schedule:
-    # UTC 10:00 = 北京时间每周五 18:00；GitHub 高峰期可能有延迟
-    - cron: "0 10 * * 5"
+    # UTC 04:00 = 北京时间每周五 12:00；GitHub 高峰期可能有延迟
+    - cron: "0 4 * * 5"
   workflow_dispatch:
 
 permissions:

@@ -51,7 +51,7 @@ _Avoid_: 提交列表、变更记录
 ### 开源周报推送
 
 **开源周报推送**：
-每周五 18:00 由 GitHub Actions 定时生成并发送到企业微信的当周开源项目周报，固定包含 GitHub Trending 与 HelloGitHub 两个板块。
+每周五 12:00 由 GitHub Actions 定时生成并发送到企业微信的当周开源项目周报，固定包含 GitHub Trending 与 HelloGitHub 两个板块。
 _Avoid_: 每周推送、GitHub 周报、定时推送
 
 **抓取失败告警**：
