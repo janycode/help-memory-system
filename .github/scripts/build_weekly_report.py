@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""生成开源周报：GitHub Trending(weekly) + HelloGitHub 最新一期，输出企业微信纯文本 payload。
+"""生成开源周报：GitHub Trending(weekly) + Agent Skills 本周热榜 + HelloGitHub 最新一期，输出企业微信纯文本 payload。
 
 用法：
     python build_weekly_report.py                 # 打印周报正文，便于本地查看
     python build_weekly_report.py --payload a.json # 同时写出企微 payload JSON
     python build_weekly_report.py --translate      # 调用 GitHub Models 把英文简介翻译为中文
 
-退出码：0 正常（含单来源失败、翻译失败回退英文）；2 两个来源均失败。
+退出码：0 正常（含单来源失败、翻译失败回退英文）；2 所有来源均失败。
 """
 import argparse
 import json
 import os
 import re
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 import requests
 from bs4 import BeautifulSoup
@@ -24,17 +24,23 @@ TRENDING_URL = "https://github.com/trending?since=weekly"
 HG_README_URL = "https://raw.githubusercontent.com/521xueweihan/HelloGitHub/master/README.md"
 HG_CONTENT_URL = "https://raw.githubusercontent.com/521xueweihan/HelloGitHub/master/content/HelloGitHub{}.md"
 MODELS_URL = "https://models.github.ai/inference/chat/completions"
+# GitHub 没有官方的 Skills 热榜，用 Search API 按最近 7 天更新取 topic:agent-skills
+SKILL_SEARCH_URL = "https://api.github.com/search/repositories"
+SKILL_QUERY = "topic:agent-skills"
+SKILL_WINDOW_DAYS = 7
+SKILL_MIN_STARS = 100
 
 MAX_TRENDING = 10
+MAX_SKILLS = 5
 MAX_HELLOGITHUB = 10
 # 企业微信 text 消息 content 上限 2048 字节
 BYTE_BUDGET = 2048
 
 
-def fetch(url):
-    resp = requests.get(url, headers={"User-Agent": UA}, timeout=30)
+def fetch(url, params=None):
+    resp = requests.get(url, headers={"User-Agent": UA}, params=params, timeout=30)
     resp.raise_for_status()
-    return resp.text
+    return resp
 
 
 def parse_trending(html):
@@ -69,6 +75,39 @@ def parse_trending(html):
             "stars": stars,
         })
         if len(items) >= MAX_TRENDING:
+            break
+    return items
+
+
+def fetch_skills():
+    """按最近 7 天有更新、star 数降序取 Agent Skills 仓库。"""
+    since = (date.today() - timedelta(days=SKILL_WINDOW_DAYS)).isoformat()
+    items = []
+    for page in (1, 2):
+        resp = fetch(SKILL_SEARCH_URL, params={
+            "q": SKILL_QUERY,
+            "sort": "stars",
+            "order": "desc",
+            "per_page": 100,
+            "page": page,
+        })
+        data = resp.json()
+        batch = data.get("items", [])
+        if not batch:
+            break
+        for repo in batch:
+            if repo.get("pushed_at", "")[:10] < since:
+                continue
+            if repo.get("stargazers_count", 0) < SKILL_MIN_STARS:
+                continue
+            items.append({
+                "repo": repo["full_name"],
+                "desc": (repo.get("description") or "").strip(),
+                "stars": f"⭐{repo['stargazers_count']:,}",
+            })
+            if len(items) >= MAX_SKILLS:
+                return items
+        if len(batch) < 100:
             break
     return items
 
@@ -157,8 +196,9 @@ def translate_texts(texts, token, model="gpt-4o-mini"):
         return {}
 
 
-def render(trending, hg_volume, hg_items, today, trans, t_count, h_count):
+def render(trending, skills, hg_volume, hg_items, today, trans, t_count, s_count, h_count):
     lines = [f"🔥 开源周报 | {today}", ""]
+    t_base = 0
 
     if trending:
         lines.append(f"【GitHub Trending · 本周热门 Top {t_count}】")
@@ -167,20 +207,35 @@ def render(trending, hg_volume, hg_items, today, trans, t_count, h_count):
             if it["stars"]:
                 line += f"（{it['stars']}）"
             lines.append(line)
-            desc = trans.get(i - 1, it["desc"])
+            desc = trans.get(t_base + i - 1, it["desc"])
             if desc:
                 lines.append(f"   {desc}")
     else:
         lines.append("⚠️ GitHub Trending 本板块抓取失败")
 
     lines.append("")
+    s_base = len(trending)
+    if skills:
+        lines.append(f"【Agent Skills · 近 7 天热门 Top {s_count}】")
+        for j, it in enumerate(skills[:s_count], 1):
+            line = f"{j}. {it['repo']}"
+            if it["stars"]:
+                line += f"（{it['stars']}）"
+            lines.append(line)
+            desc = trans.get(s_base + j - 1, it["desc"])
+            if desc:
+                lines.append(f"   {desc}")
+    else:
+        lines.append("⚠️ Agent Skills 本板块抓取失败")
+
+    lines.append("")
+    h_base = s_base + len(skills)
     if hg_items:
         title = f"【HelloGitHub 第 {hg_volume} 期精选】" if hg_volume else "【HelloGitHub 最新刊精选】"
         lines.append(title)
-        base = len(trending)
         for j, it in enumerate(hg_items[:h_count], 1):
             lines.append(f"{j}. {it['name']}")
-            desc = trans.get(base + j - 1, it["desc"])
+            desc = trans.get(h_base + j - 1, it["desc"])
             if desc:
                 lines.append(f"   {desc}")
     else:
@@ -189,13 +244,15 @@ def render(trending, hg_volume, hg_items, today, trans, t_count, h_count):
     return "\n".join(lines)
 
 
-def build_message(trending, hg_volume, hg_items, today, trans):
+def build_message(trending, skills, hg_volume, hg_items, today, trans):
     """描述保持完整不截断，只按字节预算递减条目数量。"""
-    for t_count, h_count in [(10, 10), (8, 8), (6, 6), (5, 5), (4, 4), (3, 3)]:
-        msg = render(trending, hg_volume, hg_items, today, trans, t_count, h_count)
+    for t_count, s_count, h_count in [(10, 5, 10), (8, 5, 8), (6, 5, 6), (5, 4, 5),
+                                      (4, 4, 4), (3, 3, 3), (2, 2, 2)]:
+        msg = render(trending, skills, hg_volume, hg_items, today, trans,
+                     t_count, s_count, h_count)
         if len(msg.encode("utf-8")) <= BYTE_BUDGET:
             return msg
-    return render(trending, hg_volume, hg_items, today, trans, 1, 1)
+    return render(trending, skills, hg_volume, hg_items, today, trans, 1, 1, 1)
 
 
 def main():
@@ -206,30 +263,37 @@ def main():
     args = parser.parse_args()
 
     today = date.today().isoformat()
-    trending, hg_volume, hg_items = [], None, []
+    trending, skills, hg_volume, hg_items = [], [], None, []
     errors = []
 
     try:
-        trending = parse_trending(fetch(TRENDING_URL))
+        trending = parse_trending(fetch(TRENDING_URL).text)
     except Exception as e:  # noqa: BLE001 - 单来源失败不阻断整体
         errors.append(f"GitHub Trending: {e}")
 
     try:
-        readme = fetch(HG_README_URL)
+        skills = fetch_skills()
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"Agent Skills: {e}")
+
+    try:
+        readme = fetch(HG_README_URL).text
         volume = latest_hello_github_volume(readme)
         if volume:
             hg_volume = volume
-            hg_items = parse_hello_github(fetch(HG_CONTENT_URL.format(volume)))
+            hg_items = parse_hello_github(fetch(HG_CONTENT_URL.format(volume)).text)
     except Exception as e:  # noqa: BLE001
         errors.append(f"HelloGitHub: {e}")
 
-    if not trending and hg_volume is None:
-        print("开源周报抓取失败，两个来源均不可用：" + "; ".join(errors), file=sys.stderr)
+    if not trending and not skills and hg_volume is None:
+        print("开源周报抓取失败，所有来源均不可用：" + "; ".join(errors), file=sys.stderr)
         return 2
 
     trans = {}
     if args.translate:
-        descs = [it["desc"] for it in trending] + [it["desc"] for it in hg_items]
+        descs = ([it["desc"] for it in trending]
+                 + [it["desc"] for it in skills]
+                 + [it["desc"] for it in hg_items])
         pending_index = [i for i, d in enumerate(descs) if d]
         raw = translate_texts([descs[i] for i in pending_index],
                               args.token or os.environ.get("GH_MODELS_TOKEN"))
@@ -237,7 +301,7 @@ def main():
             if pos in raw:
                 trans[i] = raw[pos]
 
-    message = build_message(trending, hg_volume, hg_items, today, trans)
+    message = build_message(trending, skills, hg_volume, hg_items, today, trans)
     print(message)
 
     if args.payload:

@@ -37,7 +37,7 @@ jobs:
           code=$?
           set -e
           if [ "$code" -eq 2 ]; then
-            jq -n '{msgtype:"text",text:{content:"⚠️ 开源周报抓取失败：GitHub Trending 与 HelloGitHub 均不可用，请检查 Actions 日志"}}' > /tmp/payload.json
+            jq -n '{msgtype:"text",text:{content:"⚠️ 开源周报抓取失败：GitHub Trending、Agent Skills 与 HelloGitHub 均不可用，请检查 Actions 日志"}}' > /tmp/payload.json
           elif [ "$code" -ne 0 ]; then
             echo "周报脚本异常退出，退出码 $code"
             exit "$code"
